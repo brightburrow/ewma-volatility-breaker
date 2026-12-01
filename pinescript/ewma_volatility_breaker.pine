@@ -1,0 +1,160 @@
+//@version=6
+// EWMA + Volatility Breaker — Bright Burrow Labs (https://brightburrowlabs.com)
+// Open-source reference strategy with SPY-3 (SPY 1D) and BTC-1 (BTCUSDT 1D) presets.
+// Causal close-confirmed signals; orders execute at the next bar's open (zero lookahead).
+strategy(
+    "EWMA + Volatility Breaker [Bright Burrow Labs]",
+    shorttitle = "EWMA-VB",
+    overlay = true,
+    initial_capital = 10000,
+    default_qty_type = strategy.percent_of_equity,
+    default_qty_value = 100,
+    commission_type = strategy.commission.percent,
+    commission_value = 0.0,
+    process_orders_on_close = false,
+    pyramiding = 0,
+    calc_on_every_tick = false
+)
+
+// ── Preset Selector ──────────────────────────────────────────────────────────
+preset = input.string(
+    "SPY-3 (SPY 1D · EMA 50/150)",
+    "Preset",
+    options = [
+        "Custom",
+        "SPY-3 (SPY 1D · EMA 50/150)",
+        "BTC-1 (BTC 1D · DEMA 20/80)"
+    ],
+    group = "Preset",
+    tooltip = "Select a validated preset or choose Custom to use the manual parameters below."
+)
+
+// ── Custom Strategy Inputs ───────────────────────────────────────────────────
+inMaType     = input.string("EMA", "MA Type", options = ["SMA", "EMA", "SMMA (RMA)", "WMA", "VWMA", "DEMA", "HMA", "Carver EWMA", "Carver EWMA Finite"], group = "Custom Inputs")
+inEntryFast  = input.int(50,   "Entry Fast Length", minval = 1, maxval = 2000, group = "Custom Inputs")
+inEntrySlow  = input.int(150,  "Entry Slow Length", minval = 1, maxval = 2000, group = "Custom Inputs")
+inExitFast   = input.int(50,   "Exit Fast Length",  minval = 1, maxval = 2000, group = "Custom Inputs")
+inExitSlow   = input.int(150,  "Exit Slow Length",  minval = 1, maxval = 2000, group = "Custom Inputs")
+inFilterLen  = input.int(90,   "Breaker Filter Length", minval = 1, maxval = 2000, group = "Custom Inputs")
+inBreakerVol = input.float(0.0125, "Breaker 20-Bar Return Stdev", minval = 0.0, maxval = 10.0, step = 0.0025, group = "Custom Inputs", tooltip = "Set to 10.0 to disable the volatility breaker.")
+inBreakerBlk = input.int(3,    "Breaker Cooldown Bars", minval = 1, maxval = 1000, group = "Custom Inputs")
+inDirection  = input.string("Long Only", "Trade Direction", options = ["Long Only", "Long and Short"], group = "Custom Inputs")
+inSource     = input.source(close, "Source", group = "Custom Inputs")
+
+// ── Display Inputs ───────────────────────────────────────────────────────────
+showLines    = input.bool(true, "Plot Entry & Filter MAs", group = "Display")
+showBreaker  = input.bool(true, "Mark Breaker Triggers (Z)", group = "Display")
+showTable    = input.bool(true, "Show Summary Table", group = "Display")
+
+// ── Resolve Active Preset Parameters ─────────────────────────────────────────
+isSpy3 = preset == "SPY-3 (SPY 1D · EMA 50/150)"
+isBtc1 = preset == "BTC-1 (BTC 1D · DEMA 20/80)"
+
+maType     = isSpy3 ? "EMA"  : isBtc1 ? "DEMA" : inMaType
+entryFast  = isSpy3 ? 50     : isBtc1 ? 20     : inEntryFast
+entrySlow  = isSpy3 ? 150    : isBtc1 ? 80     : inEntrySlow
+exitFast   = isSpy3 ? 50     : isBtc1 ? 20     : inExitFast
+exitSlow   = isSpy3 ? 150    : isBtc1 ? 80     : inExitSlow
+filterLen  = isSpy3 ? 90     : isBtc1 ? 50     : inFilterLen
+breakerVol = isSpy3 ? 0.0125 : isBtc1 ? 0.030  : inBreakerVol
+breakerBlk = isSpy3 ? 3      : isBtc1 ? 3      : inBreakerBlk
+tradeDir   = (isSpy3 or isBtc1) ? "Long Only" : inDirection
+src        = (isSpy3 or isBtc1) ? close       : inSource
+
+// ── Moving Average Helper (exact parity with python/ewma.py) ─────────────────
+f_carver_ewma(float x, int len) =>
+    float alpha = 2.0 / (len + 1)
+    var float val = na
+    val := na(val) ? x : (na(x) ? val : alpha * x + (1.0 - alpha) * val)
+    val
+
+f_carver_finite(float x, int len) =>
+    float alpha = 2.0 / (len + 1)
+    float s = 0.0
+    float ws = 0.0
+    float w = 1.0
+    for i = 0 to len - 1
+        float v = x[i]
+        if not na(v)
+            s += v * w
+            ws += w
+        w *= (1.0 - alpha)
+    ws != 0.0 ? s / ws : na
+
+f_ma(float x, int len, string kind) =>
+    switch kind
+        "SMA"                => ta.sma(x, len)
+        "EMA"                => ta.ema(x, len)
+        "SMMA (RMA)"         => ta.rma(x, len)
+        "WMA"                => ta.wma(x, len)
+        "VWMA"               => ta.vwma(x, len)
+        "DEMA"               =>
+            float e1 = ta.ema(x, len)
+            float e2 = ta.ema(e1, len)
+            2.0 * e1 - e2
+        "HMA"                => ta.hma(x, len)
+        "Carver EWMA"        => f_carver_ewma(x, len)
+        "Carver EWMA Finite" => f_carver_finite(x, len)
+        => ta.ema(x, len)
+
+// ── Signal & Volatility Breaker State Machine ────────────────────────────────
+maEntryFast = f_ma(src, entryFast, maType)
+maEntrySlow = f_ma(src, entrySlow, maType)
+maExitFast  = f_ma(src, exitFast,  maType)
+maExitSlow  = f_ma(src, exitSlow,  maType)
+filterMA    = f_ma(close, filterLen, maType)
+
+dailyRet = not na(close[1]) and close[1] != 0.0 ? close / close[1] - 1.0 : na
+vol20    = ta.stdev(dailyRet, 20)
+
+breakerTrigger = not na(filterMA) and not na(filterMA[5]) and not na(vol20) and close < filterMA and (filterMA - filterMA[5]) < 0.0 and vol20 > breakerVol
+
+var int cooldown = 0
+if cooldown > 0
+    cooldown -= 1
+if breakerTrigger
+    cooldown := breakerBlk
+blocked = cooldown > 0
+
+longCond  = ta.crossover(maEntryFast, maEntrySlow) and not blocked
+shortCond = ta.crossunder(maExitFast, maExitSlow)
+
+// ── Strategy Orders (queued at close, filled at next open) ───────────────────
+both = tradeDir == "Long and Short"
+if breakerTrigger and strategy.position_size > 0
+    strategy.close("Long", comment = "Breaker")
+if longCond
+    if strategy.position_size < 0
+        strategy.close("Short", comment = "Close Short")
+    strategy.entry("Long", strategy.long)
+if shortCond
+    if strategy.position_size > 0
+        strategy.close("Long", comment = "Close Long")
+    if both
+        strategy.entry("Short", strategy.short)
+
+// ── Plots & Markers ──────────────────────────────────────────────────────────
+plot(showLines ? maEntryFast : na, "Entry Fast", color = color.new(#0f766e, 0), linewidth = 2)
+plot(showLines ? maEntrySlow : na, "Entry Slow", color = color.new(#b45309, 0), linewidth = 2)
+plot(showLines ? filterMA    : na, "Breaker Filter", color = color.new(#64748b, 40), linewidth = 1, style = plot.style_line)
+
+zFirst = breakerTrigger and not nz(breakerTrigger[1], false)
+plotshape(showBreaker and zFirst, title = "Breaker Trigger", style = shape.labeldown, text = "Z", location = location.abovebar, color = color.new(#dc2626, 15), textcolor = color.white, size = size.tiny)
+
+// ── Compact Info Table ───────────────────────────────────────────────────────
+var table info = table.new(position.top_right, 2, 5, bgcolor = color.new(#0f172a, 15), border_width = 1, border_color = color.new(#94a3b8, 60))
+if showTable and barstate.islast
+    string tag = isSpy3 ? "SPY-3" : isBtc1 ? "BTC-1" : "Custom"
+    string posTxt = strategy.position_size > 0 ? "Long" : strategy.position_size < 0 ? "Short" : "Flat"
+    float netPct = (strategy.equity / strategy.initial_capital - 1.0) * 100.0
+    float wrPct  = strategy.closedtrades > 0 ? (100.0 * strategy.wintrades / strategy.closedtrades) : na
+    table.cell(info, 0, 0, "Bright Burrow Labs", text_color = color.new(#fbbf24, 0), text_size = size.small)
+    table.cell(info, 1, 0, tag, text_color = color.white, text_size = size.small)
+    table.cell(info, 0, 1, "Status", text_color = color.silver, text_size = size.small)
+    table.cell(info, 1, 1, posTxt, text_color = strategy.position_size > 0 ? color.lime : color.white, text_size = size.small)
+    table.cell(info, 0, 2, "Net Return", text_color = color.silver, text_size = size.small)
+    table.cell(info, 1, 2, (netPct >= 0 ? "+" : "") + str.tostring(netPct, "#,##0.0") + "%", text_color = netPct >= 0 ? color.lime : color.red, text_size = size.small)
+    table.cell(info, 0, 3, "Closed Trades", text_color = color.silver, text_size = size.small)
+    table.cell(info, 1, 3, str.tostring(strategy.closedtrades), text_color = color.white, text_size = size.small)
+    table.cell(info, 0, 4, "Win Rate", text_color = color.silver, text_size = size.small)
+    table.cell(info, 1, 4, na(wrPct) ? "n/a" : str.tostring(wrPct, "0.0") + "%", text_color = color.white, text_size = size.small)

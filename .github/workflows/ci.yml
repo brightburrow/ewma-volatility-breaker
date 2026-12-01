@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run Python parity & unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Validate Colab notebook JSON
+        run: |
+          python3 -c "
+          import json
+          nb = json.load(open('notebooks/reproduce_spy_btc.ipynb'))
+          assert nb['nbformat'] == 4 and len(nb['cells']) >= 5
+          print(f'Notebook valid: {len(nb[\"cells\"])} cells')
+          "
