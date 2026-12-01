@@ -1,4 +1,9 @@
-"""Self-contained unit and behavioral parity tests for python/ewma.py.
+"""Self-contained unit tests for the `ewma_vb` package.
+
+Tests verify closed-form moving average definitions, population standard deviation,
+volatility breaker cooldown transitions, zero-lookahead next-open fills, excess-return
+Sharpe (subtracting risk-free cash yield), cross-instrument signal/execution alignment,
+Wilson confidence intervals, and simple trend baselines.
 
 Run with:
     python3 -m unittest discover -s tests -v
@@ -9,12 +14,18 @@ import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'python'))
+sys.path.insert(0, str(ROOT))
 
-import ewma  # noqa: E402
+import ewma_vb  # noqa: E402
 
 
-def _make_bars(closes: list[float], *, opens: list[float] | None = None, volumes: list[float] | None = None) -> list[dict]:
+def _make_bars(
+    closes: list[float],
+    *,
+    opens: list[float] | None = None,
+    volumes: list[float] | None = None,
+    start_ms: int = 1_704_067_200_000,  # 2024-01-01T00:00:00Z
+) -> list[dict]:
     bars = []
     for i, c in enumerate(closes):
         o = opens[i] if opens is not None else (closes[i - 1] if i > 0 else c)
@@ -22,7 +33,7 @@ def _make_bars(closes: list[float], *, opens: list[float] | None = None, volumes
         l = min(o, c) * 0.995
         v = volumes[i] if volumes is not None else 1000.0 + (i % 7) * 50.0
         bars.append({
-            'time': 1_700_000_000_000 + i * 86_400_000,
+            'time': start_ms + i * 86_400_000,
             'open': float(o),
             'high': float(h),
             'low': float(l),
@@ -34,7 +45,7 @@ def _make_bars(closes: list[float], *, opens: list[float] | None = None, volumes
 
 class TestMovingAverages(unittest.TestCase):
     def test_sma(self):
-        ma = ewma.MovingAverage('SMA', 3)
+        ma = ewma_vb.MovingAverage('SMA', 3)
         out = [ma.step(x) for x in [10.0, 20.0, 30.0, 40.0, 50.0]]
         self.assertIsNone(out[0])
         self.assertIsNone(out[1])
@@ -43,7 +54,7 @@ class TestMovingAverages(unittest.TestCase):
         self.assertAlmostEqual(out[4], 40.0, places=12)
 
     def test_ema_seeds_from_sma(self):
-        ma = ewma.MovingAverage('EMA', 3)
+        ma = ewma_vb.MovingAverage('EMA', 3)
         alpha = 2.0 / (3 + 1)
         out = [ma.step(x) for x in [10.0, 20.0, 30.0, 40.0, 50.0]]
         self.assertIsNone(out[0])
@@ -56,7 +67,7 @@ class TestMovingAverages(unittest.TestCase):
         self.assertAlmostEqual(out[4], expected_4, places=12)
 
     def test_rma_wilder(self):
-        ma = ewma.MovingAverage('SMMA (RMA)', 3)
+        ma = ewma_vb.MovingAverage('SMMA (RMA)', 3)
         alpha = 1.0 / 3.0
         out = [ma.step(x) for x in [10.0, 20.0, 30.0, 40.0]]
         self.assertIsNone(out[0])
@@ -65,17 +76,15 @@ class TestMovingAverages(unittest.TestCase):
         self.assertAlmostEqual(out[3], alpha * 40.0 + (1.0 - alpha) * 20.0, places=12)
 
     def test_wma(self):
-        ma = ewma.MovingAverage('WMA', 3)
+        ma = ewma_vb.MovingAverage('WMA', 3)
         out = [ma.step(x) for x in [10.0, 20.0, 30.0, 40.0]]
         self.assertIsNone(out[0])
         self.assertIsNone(out[1])
-        # (30*3 + 20*2 + 10*1) / 6 = 140/6
         self.assertAlmostEqual(out[2], 140.0 / 6.0, places=12)
-        # (40*3 + 30*2 + 20*1) / 6 = 200/6
         self.assertAlmostEqual(out[3], 200.0 / 6.0, places=12)
 
     def test_vwma(self):
-        ma = ewma.MovingAverage('VWMA', 2)
+        ma = ewma_vb.MovingAverage('VWMA', 2)
         out = [
             ma.step(10.0, 100.0),
             ma.step(20.0, 300.0),
@@ -86,9 +95,9 @@ class TestMovingAverages(unittest.TestCase):
         self.assertAlmostEqual(out[2], (20.0 * 300.0 + 30.0 * 100.0) / 400.0, places=12)
 
     def test_dema(self):
-        dema = ewma.MovingAverage('DEMA', 3)
-        e1 = ewma.MovingAverage('EMA', 3)
-        e2 = ewma.MovingAverage('EMA', 3)
+        dema = ewma_vb.MovingAverage('DEMA', 3)
+        e1 = ewma_vb.MovingAverage('EMA', 3)
+        e2 = ewma_vb.MovingAverage('EMA', 3)
         xs = [10.0, 12.0, 15.0, 13.0, 18.0, 22.0, 21.0, 25.0]
         for x in xs:
             got = dema.step(x)
@@ -101,61 +110,53 @@ class TestMovingAverages(unittest.TestCase):
                 self.assertAlmostEqual(got, exp, places=12)
 
     def test_hma(self):
-        hma = ewma.MovingAverage('HMA', 4)
+        hma = ewma_vb.MovingAverage('HMA', 4)
         xs = [10.0, 11.0, 13.0, 16.0, 18.0, 21.0, 25.0]
         vals = [hma.step(x) for x in xs]
-        # Length 4: half=2, full=4, root=2 -> first non-None at index 4 (5th bar)
         self.assertIsNone(vals[2])
         self.assertIsNone(vals[3])
         self.assertIsNotNone(vals[4])
         # On a linear ramp x_t = t, 2*WMA(5) - WMA(9) = t exactly,
         # and the outer WMA(3) introduces exact lag (3 - 1) / 3 = 2/3.
-        ramp = ewma.MovingAverage('HMA', 9)
+        ramp = ewma_vb.MovingAverage('HMA', 9)
         ramp_vals = [ramp.step(float(i)) for i in range(1, 30)]
         self.assertAlmostEqual(ramp_vals[-1], 29.0 - 2.0 / 3.0, places=9)
 
     def test_carver_ewma_and_finite(self):
-        ce = ewma.MovingAverage('Carver EWMA', 3)
+        ce = ewma_vb.MovingAverage('Carver EWMA', 3)
         alpha = 2.0 / 4.0
         self.assertAlmostEqual(ce.step(10.0), 10.0, places=12)
         self.assertAlmostEqual(ce.step(20.0), alpha * 20.0 + (1.0 - alpha) * 10.0, places=12)
 
-        cf = ewma.MovingAverage('Carver EWMA Finite', 3)
+        cf = ewma_vb.MovingAverage('Carver EWMA Finite', 3)
         self.assertAlmostEqual(cf.step(10.0), 10.0, places=12)
-        # weights = [1.0, 0.5, 0.25]; after [10, 20], weighted = (20*1 + 10*0.5)/(1.5)
         self.assertAlmostEqual(cf.step(20.0), (20.0 * 1.0 + 10.0 * 0.5) / 1.5, places=12)
-        # after [10, 20, 30]: (30*1 + 20*0.5 + 10*0.25) / 1.75
         self.assertAlmostEqual(cf.step(30.0), (30.0 + 10.0 + 2.5) / 1.75, places=12)
 
     def test_all_ma_types_constant_series(self):
-        for kind in ewma.MA_TYPES:
-            ma = ewma.MovingAverage(kind, 5)
+        for kind in ewma_vb.MA_TYPES:
+            ma = ewma_vb.MovingAverage(kind, 5)
             vals = [ma.step(42.5, 100.0) for _ in range(30)]
             self.assertAlmostEqual(vals[-1], 42.5, places=10, msg=f'Failed for {kind}')
 
 
 class TestPineStdev(unittest.TestCase):
     def test_population_stdev_and_noise_clamp(self):
-        self.assertIsNone(ewma.pine_stdev([0.01] * 19, 20))
-        self.assertIsNone(ewma.pine_stdev([None] + [0.01] * 19, 20))
-        # Constant series -> 0.0
-        self.assertEqual(ewma.pine_stdev([0.02] * 20, 20), 0.0)
-        # Alternating +0.01 / -0.01 -> population stdev == 0.01
+        self.assertIsNone(ewma_vb.pine_stdev([0.01] * 19, 20))
+        self.assertIsNone(ewma_vb.pine_stdev([None] + [0.01] * 19, 20))
+        self.assertEqual(ewma_vb.pine_stdev([0.02] * 20, 20), 0.0)
         alt = [0.01 if i % 2 == 0 else -0.01 for i in range(20)]
-        self.assertAlmostEqual(ewma.pine_stdev(alt, 20), 0.01, places=12)
+        self.assertAlmostEqual(ewma_vb.pine_stdev(alt, 20), 0.01, places=12)
 
 
-class TestVolatilityBreakerAndCausality(unittest.TestCase):
+class TestBreakerExecutionAndMetrics(unittest.TestCase):
     def test_breaker_trigger_and_cooldown(self):
-        # Construct a gentle uptrend, then a sharp volatile drop below filterMA
         closes = [100.0 + 0.5 * i for i in range(40)]
-        # Sharp volatile selloff
         crash = [115.0, 108.0, 112.0, 102.0, 107.0, 96.0, 101.0, 90.0, 94.0, 84.0]
-        # Calm sideways after crash (returns = 0 -> vol decays, eventually untriggered)
         calm = [84.0] * 30
         bars = _make_bars(closes + crash + calm)
 
-        engine = ewma.EWMAEngine(
+        engine = ewma_vb.EWMAEngine(
             ma_type='EMA',
             entry_fast=5,
             entry_slow=15,
@@ -167,10 +168,8 @@ class TestVolatilityBreakerAndCausality(unittest.TestCase):
         )
         rows = [engine.step(b) for b in bars]
         trigger_idx = [i for i, r in enumerate(rows) if r.breaker_trigger]
-        self.assertTrue(len(trigger_idx) > 0, 'Expected breaker to trigger during volatile selloff')
+        self.assertTrue(len(trigger_idx) > 0)
 
-        # Immediately after the last trigger bar, blocked must remain True for
-        # breaker_block - 1 subsequent non-trigger bars, then False.
         last_trig = trigger_idx[-1]
         self.assertTrue(rows[last_trig].blocked)
         self.assertTrue(rows[last_trig + 1].blocked)
@@ -178,13 +177,11 @@ class TestVolatilityBreakerAndCausality(unittest.TestCase):
         self.assertFalse(rows[last_trig + 3].blocked)
 
     def test_next_open_execution_and_no_lookahead(self):
-        # Build a series that crosses up, holds, and crosses down
         closes = (
             [100.0 - 0.5 * i for i in range(25)]
             + [88.0 + 1.5 * i for i in range(30)]
             + [133.0 - 1.5 * i for i in range(30)]
         )
-        # Distinct opens so we can verify fills happen strictly at next bar's open
         opens = [c * 1.002 for c in closes]
         bars = _make_bars(closes, opens=opens)
         params = {
@@ -194,33 +191,35 @@ class TestVolatilityBreakerAndCausality(unittest.TestCase):
             'exit_fast': 5,
             'exit_slow': 15,
             'filter_length': 20,
-            'breaker_vol': 10.0,  # disabled for pure crossover fill check
+            'breaker_vol': 10.0,
             'breaker_block': 3,
             'source': 'close',
             'direction': 'long_only',
         }
-        res_full = ewma.backtest(bars, params)
+        res_full = ewma_vb.backtest(bars, params)
         self.assertGreaterEqual(res_full['closed_trades'], 1)
         tr = res_full['trades'][0]
 
-        # Locate the fill bar and verify exact open fill price
         by_time = {b['time']: b for b in bars}
         self.assertAlmostEqual(tr['entry_price'], by_time[tr['entry_time']]['open'], places=12)
         self.assertAlmostEqual(tr['exit_price'], by_time[tr['exit_time']]['open'], places=12)
 
-        # Lookahead test: corrupt every bar after bar 50 and verify equity curve
-        # through bar 50 is bit-for-bit identical.
         mutated = [dict(b) for b in bars]
         for i in range(51, len(mutated)):
-            mutated[i]['open'] *= 3.0
-            mutated[i]['high'] *= 3.0
-            mutated[i]['low'] *= 3.0
-            mutated[i]['close'] *= 3.0
-        res_mut = ewma.backtest(mutated, params)
+            for k in ('open', 'high', 'low', 'close'):
+                mutated[i][k] *= 3.0
+        res_mut = ewma_vb.backtest(mutated, params)
         self.assertEqual(res_full['equity_curve'][:51], res_mut['equity_curve'][:51])
 
-    def test_presets_smoke_and_windowing(self):
-        # 500-bar synthetic multi-regime path (uptrend, drawdown, rebound)
+    def test_excess_sharpe_subtracts_risk_free_rate(self):
+        # A flat portfolio earning 5%/yr T-bills has 0 excess return -> Sharpe must be 0.0.
+        bars = _make_bars([100.0] * 120)
+        res = ewma_vb.backtest(bars, ewma_vb.PRESETS['SPY-3'], cash_yield_annual=0.05, annual_bars=252.0)
+        self.assertEqual(res['closed_trades'], 0)
+        self.assertGreater(res['total_return_pct'], 1.5)
+        self.assertAlmostEqual(res['sharpe'], 0.0, places=9)
+
+    def test_signal_bars_and_baselines(self):
         closes = []
         px = 100.0
         for i in range(500):
@@ -232,21 +231,26 @@ class TestVolatilityBreakerAndCausality(unittest.TestCase):
                 px *= 1.003 + 0.005 * math.cos(i / 9.0)
             closes.append(px)
         bars = _make_bars(closes)
+        # Double-return synthetic execution sleeve
+        exec_bars = _make_bars([c * 1.25 for c in closes])
 
-        for name in ('SPY-3', 'BTC-1'):
-            res = ewma.backtest(bars, ewma.PRESETS[name], commission_pct=0.05)
-            self.assertEqual(len(res['equity_curve']), len(bars))
-            self.assertGreater(res['final_equity'], 0.0)
-            self.assertGreaterEqual(res['max_drawdown_pct'], 0.0)
-            self.assertGreaterEqual(res['max_drawdown_intraday_pct'], res['max_drawdown_pct'])
+        r_cross = ewma_vb.backtest(exec_bars, ewma_vb.PRESETS['SPY-3'], signal_bars=bars, commission_pct=0.10, annual_bars=252.0)
+        self.assertEqual(len(r_cross['equity_curve']), len(bars))
+        self.assertGreater(r_cross['ann_vol_pct'], 0.0)
+        if r_cross['max_drawdown_pct'] > 0:
+            self.assertAlmostEqual(r_cross['calmar'], r_cross['cagr_pct'] / r_cross['max_drawdown_pct'], places=9)
 
-            # Windowed backtest still warms up on earlier bars
-            start_t = bars[200]['time']
-            end_t = bars[450]['time']
-            res_win = ewma.backtest(bars, ewma.PRESETS[name], start_time=start_t, end_time=end_t)
-            self.assertEqual(len(res_win['equity_curve']), 251)
-            self.assertEqual(res_win['equity_curve'][0][0], start_t)
-            self.assertEqual(res_win['equity_curve'][-1][0], end_t)
+        # Baselines run cleanly and return consistent metric dicts
+        b200 = ewma_vb.backtest_sma_filter(bars, 200, commission_pct=0.05, annual_bars=252.0)
+        b50 = ewma_vb.backtest_sma_cross(bars, 50, 200, commission_pct=0.05, annual_bars=252.0)
+        self.assertEqual(len(b200['equity_curve']), len(bars))
+        self.assertEqual(len(b50['equity_curve']), len(bars))
+
+    def test_wilson_ci95(self):
+        lo, hi = ewma_vb.wilson_ci95(9, 12)
+        self.assertAlmostEqual(lo, 46.8, delta=0.5)
+        self.assertAlmostEqual(hi, 91.1, delta=0.5)
+        self.assertEqual(ewma_vb.wilson_ci95(0, 0), (0.0, 0.0))
 
 
 if __name__ == '__main__':

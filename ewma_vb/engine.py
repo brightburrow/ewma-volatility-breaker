@@ -1,15 +1,16 @@
-"""Reference implementation of the EWMA + Volatility Breaker trend model.
+"""Core causal engine for the EWMA + Volatility Breaker trend model.
 
-Zero external dependencies (Python standard library only). Arithmetic matches the
-companion TradingView Pine Script v6 indicator (`pinescript/ewma_volatility_breaker.pine`)
-operation for operation:
-  - Causal signals evaluated strictly at bar close.
-  - Market orders filled at the next bar's open (zero lookahead).
-  - Volatility breaker: close < filterMA, 5-bar filter slope < 0, and
-    20-bar population standard deviation of daily returns > breaker_vol.
+Zero external dependencies (Python standard library only). Moving averages,
+population standard deviation, crossover rules, volatility breaker cooldowns,
+and next-open order execution follow TradingView Pine Script v6 semantics:
+  - Signals are evaluated strictly at bar close.
+  - Market orders fill at the next bar's open (zero lookahead).
+  - Volatility breaker triggers when close < filterMA, 5-bar filter slope < 0,
+    and 20-bar population stdev of 1-bar close returns > breaker_vol.
 """
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 
 
@@ -40,7 +41,7 @@ PRESETS = {
         'direction': 'long_only',
     },
     'BTC-1': {
-        'market': 'BTCUSDT (1D)',
+        'market': 'BTC-USD (1D)',
         'ma_type': 'DEMA',
         'entry_fast': 20,
         'entry_slow': 80,
@@ -53,6 +54,24 @@ PRESETS = {
         'direction': 'long_only',
     },
 }
+
+_MS_PER_YEAR = 365.25 * 86_400_000.0
+
+
+def _ts_to_date(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime('%Y-%m-%d')
+
+
+def wilson_ci95(wins: int, total: int) -> tuple[float, float]:
+    """Wilson score 95% confidence interval for a binomial proportion (in percent)."""
+    if total <= 0:
+        return (0.0, 0.0)
+    z = 1.959963984540054
+    p = wins / total
+    denom = 1.0 + z * z / total
+    center = (p + z * z / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * total)) / total)) / denom
+    return (max(0.0, (center - half) * 100.0), min(100.0, (center + half) * 100.0))
 
 
 def _hma_lengths(length: int) -> tuple[int, int]:
@@ -280,19 +299,11 @@ class EWMAEngine:
         l1, l2, l3, l4 = self.lengths
         p1, p2 = self.previous.get(l1), self.previous.get(l2)
         c1, c2 = values.get(l1), values.get(l2)
-        cross_up = (
-            None not in (p1, p2, c1, c2)
-            and c1 > c2
-            and p1 <= p2
-        )
+        cross_up = None not in (p1, p2, c1, c2) and c1 > c2 and p1 <= p2
 
         p3, p4 = self.previous.get(l3), self.previous.get(l4)
         c3, c4 = values.get(l3), values.get(l4)
-        cross_dn = (
-            None not in (p3, p4, c3, c4)
-            and c3 < c4
-            and p3 >= p4
-        )
+        cross_dn = None not in (p3, p4, c3, c4) and c3 < c4 and p3 >= p4
 
         self.previous = values
         self.prev_close = close
@@ -305,15 +316,107 @@ class EWMAEngine:
         )
 
 
+def _compute_curve_metrics(
+    curve: list[tuple[int, float]],
+    rf_daily: list[float],
+    initial_capital: float,
+    annual_bars: float,
+) -> dict:
+    """Compute consistent Total Return, CAGR, Ann Vol, Excess Sharpe, Max DD, and Calmar."""
+    n = len(curve)
+    if n == 0:
+        return {
+            'total_return_pct': 0.0,
+            'cagr_pct': 0.0,
+            'ann_vol_pct': 0.0,
+            'max_drawdown_pct': 0.0,
+            'sharpe': 0.0,
+            'calmar': 0.0,
+        }
+
+    final_eq = curve[-1][1]
+    total_return_pct = (final_eq / initial_capital - 1.0) * 100.0
+
+    # Calendar-year CAGR guarantees exact consistency with Total Return %
+    elapsed_ms = curve[-1][0] - curve[0][0]
+    years = elapsed_ms / _MS_PER_YEAR if elapsed_ms > 0 else max(1e-9, (n - 1) / annual_bars)
+    if years > 0.0 and final_eq > 0.0:
+        cagr_pct = ((final_eq / initial_capital) ** (1.0 / years) - 1.0) * 100.0
+    else:
+        cagr_pct = 0.0
+
+    peak = initial_capital
+    max_dd = 0.0
+    for _, eq in curve:
+        peak = max(peak, eq)
+        if peak > 0.0:
+            max_dd = max(max_dd, (peak - eq) / peak * 100.0)
+
+    raw_rets = []
+    excess_rets = []
+    for i in range(1, n):
+        prev_eq = curve[i - 1][1]
+        if prev_eq > 0.0:
+            r = curve[i][1] / prev_eq - 1.0
+            rf = rf_daily[i] if i < len(rf_daily) else 0.0
+            raw_rets.append(r)
+            excess_rets.append(r - rf)
+
+    if len(raw_rets) > 1:
+        mean_raw = sum(raw_rets) / len(raw_rets)
+        var_raw = sum((r - mean_raw) ** 2 for r in raw_rets) / (len(raw_rets) - 1)
+        ann_vol_pct = math.sqrt(var_raw) * math.sqrt(annual_bars) * 100.0
+
+        mean_ex = sum(excess_rets) / len(excess_rets)
+        var_ex = sum((r - mean_ex) ** 2 for r in excess_rets) / (len(excess_rets) - 1)
+        sharpe = (mean_ex / math.sqrt(var_ex)) * math.sqrt(annual_bars) if var_ex > 1e-18 else 0.0
+    else:
+        ann_vol_pct = 0.0
+        sharpe = 0.0
+
+    calmar = (cagr_pct / max_dd) if max_dd > 1e-9 else 0.0
+    return {
+        'total_return_pct': total_return_pct,
+        'cagr_pct': cagr_pct,
+        'ann_vol_pct': ann_vol_pct,
+        'max_drawdown_pct': max_dd,
+        'sharpe': sharpe,
+        'calmar': calmar,
+    }
+
+
+def _daily_rf_lookup(
+    ts_ms: int,
+    cash_yield_series: dict[str, float] | None,
+    last_ann_rate: float,
+    cash_yield_annual: float,
+    annual_bars: float,
+) -> tuple[float, float]:
+    """Return (daily_rf_rate, updated_last_ann_rate) with forward-fill on series."""
+    if cash_yield_series is not None:
+        day = _ts_to_date(ts_ms)
+        ann = cash_yield_series.get(day, last_ann_rate)
+        ann = max(0.0, float(ann))
+        daily = (1.0 + ann) ** (1.0 / annual_bars) - 1.0 if ann > 0.0 else 0.0
+        return daily, ann
+    if cash_yield_annual:
+        ann = max(0.0, float(cash_yield_annual))
+        return (1.0 + ann) ** (1.0 / annual_bars) - 1.0, ann
+    return 0.0, 0.0
+
+
 def backtest(
     bars: list[dict],
     params: dict,
     *,
+    signal_bars: list[dict] | None = None,
     start_time: int | None = None,
     end_time: int | None = None,
     initial_capital: float = 10_000.0,
     commission_pct: float = 0.0,
     cash_yield_annual: float = 0.0,
+    cash_yield_series: dict[str, float] | None = None,
+    rf_series: dict[str, float] | None = None,
     leverage: float = 1.0,
     annual_bars: float = 365.0,
 ) -> dict:
@@ -321,20 +424,32 @@ def backtest(
 
     Parameters
     ----------
-    bars : list of dicts with keys ('time', 'open', 'high', 'low', 'close', optional 'volume').
+    bars : execution OHLCV bars (list of dicts with time/open/high/low/close/volume).
     params : dict of EWMAEngine parameters (e.g. PRESETS['SPY-3'] or PRESETS['BTC-1']).
-    start_time / end_time : optional inclusive timestamp bounds matching bar['time'].
-        Indicators always warm up on every bar before start_time; orders only execute inside the window.
-    commission_pct : one-way fee in percent (e.g. 0.05 for 5 bps, 0.10 for 10 bps).
-    cash_yield_annual : optional annualized risk-free yield earned while flat (e.g. 0.04 for 4%/yr).
-    leverage : constant exposure multiplier applied while in a position (default 1.0).
-    annual_bars : bars per year for Sharpe / cash yield (252 for equities, 365 for crypto).
+    signal_bars : optional separate OHLCV bars for generating signals (e.g. SPY signals
+        executed on SSO bars). Matched to `bars` by UTC calendar date (YYYY-MM-DD).
+    start_time / end_time : optional inclusive ms timestamp bounds. Indicators always
+        warm up on all earlier bars; orders only execute inside [start_time, end_time].
+    commission_pct : one-way fee in percent (e.g. 0.05 for 5 bps, 0.07 for 7 bps).
+    cash_yield_annual : optional constant annualized risk-free rate earned while flat.
+    cash_yield_series : optional dict mapping 'YYYY-MM-DD' -> annualized decimal yield
+        earned on idle cash (e.g. Yahoo ^IRX / 100). Forward-fills missing dates.
+    rf_series : optional dict mapping 'YYYY-MM-DD' -> annualized risk-free rate subtracted
+        when computing excess-return Sharpe. Defaults to `cash_yield_series` if omitted.
+    leverage : exposure multiplier while in a position (default 1.0).
+    annual_bars : bars per year for volatility/Sharpe/daily yield (252 equities, 365 crypto).
     """
     cfg = {k: v for k, v in params.items() if k != 'market'}
     engine = EWMAEngine(**cfg)
     both = cfg.get('direction', 'long_only') == 'long_short'
     fee_rate = commission_pct / 100.0
-    daily_cash_rate = (1.0 + cash_yield_annual) ** (1.0 / annual_bars) - 1.0 if cash_yield_annual else 0.0
+
+    # If signal_bars is separate, drive the engine on signal_bars and map to execution bars by date.
+    if signal_bars is not None:
+        exec_by_day = {_ts_to_date(b['time']): b for b in bars}
+        stream = [(sb, exec_by_day.get(_ts_to_date(sb['time']))) for sb in signal_bars]
+    else:
+        stream = [(b, b) for b in bars]
 
     cash = float(initial_capital)
     pos = 0
@@ -345,15 +460,16 @@ def backtest(
     pending: list[tuple[str, float, str]] = []
 
     peak = float(initial_capital)
-    max_dd = 0.0
     max_dd_intra = 0.0
     equity_curve: list[tuple[int, float]] = []
+    bh_curve: list[tuple[int, float]] = []
+    rf_daily_list: list[float] = []
     trades: list[dict] = []
-
+    bars_in_market = 0
+    last_ann_cash = 0.0
+    last_ann_rf = 0.0
+    effective_rf_series = rf_series if rf_series is not None else cash_yield_series
     bh_first: float | None = None
-    bh_peak = 1.0
-    bh_max_dd = 0.0
-    bh_last = 1.0
 
     def close_position(fill_price: float, fill_time: int, reason: str) -> None:
         nonlocal cash, pos, qty, entry_price, entry_time, entry_fee
@@ -377,21 +493,31 @@ def backtest(
         entry_time = None
         entry_fee = 0.0
 
-    for bar in bars:
-        t = bar['time']
+    for sig_bar, exec_bar in stream:
+        sig = engine.step(sig_bar)
+        if exec_bar is None:
+            continue
+        t = exec_bar['time']
         if end_time is not None and t > end_time:
             break
-        inside = start_time is None or t >= start_time
-        sig = engine.step(bar)
-        if not inside:
+        if start_time is not None and t < start_time:
+            _, last_ann_cash = _daily_rf_lookup(t, cash_yield_series, last_ann_cash, cash_yield_annual, annual_bars)
+            _, last_ann_rf = _daily_rf_lookup(t, effective_rf_series, last_ann_rf, cash_yield_annual if rf_series is None else 0.0, annual_bars)
             continue
 
-        o, h, l, c = float(bar['open']), float(bar['high']), float(bar['low']), float(bar['close'])
+        o, h, l, c = (
+            float(exec_bar['open']),
+            float(exec_bar['high']),
+            float(exec_bar['low']),
+            float(exec_bar['close']),
+        )
+        daily_cash, last_ann_cash = _daily_rf_lookup(t, cash_yield_series, last_ann_cash, cash_yield_annual, annual_bars)
+        daily_rf, last_ann_rf = _daily_rf_lookup(t, effective_rf_series, last_ann_rf, cash_yield_annual if rf_series is None else 0.0, annual_bars)
+        rf_daily_list.append(daily_rf)
+
         if bh_first is None:
             bh_first = o
-        bh_last = c / bh_first
-        bh_peak = max(bh_peak, bh_last)
-        bh_max_dd = max(bh_max_dd, (bh_peak - bh_last) / bh_peak * 100.0)
+        bh_curve.append((t, float(initial_capital) * (c / bh_first)))
 
         # Fill orders queued at the previous bar's close at this bar's open.
         for order, q_target, reason in pending:
@@ -411,13 +537,14 @@ def backtest(
                     entry_fee = open_fee
         pending = []
 
-        if pos == 0 and daily_cash_rate:
-            cash *= 1.0 + daily_cash_rate
+        if pos == 0 and daily_cash > 0.0:
+            cash *= 1.0 + daily_cash
+        elif pos != 0:
+            bars_in_market += 1
 
         mark = cash + (qty * (c - entry_price) * pos if pos != 0 else 0.0)
         peak = max(peak, mark)
         if peak > 0.0:
-            max_dd = max(max_dd, (peak - mark) / peak * 100.0)
             worst_px = l if pos == 1 else (h if pos == -1 else c)
             worst_eq = cash + (qty * (worst_px - entry_price) * pos if pos != 0 else 0.0)
             max_dd_intra = max(max_dd_intra, (peak - worst_eq) / peak * 100.0)
@@ -438,40 +565,40 @@ def backtest(
             if both and pos != -1 and size > 0.0:
                 pending.append(('short', size, 'short'))
 
-    final_eq = equity_curve[-1][1] if equity_curve else float(initial_capital)
-    total_return_pct = (final_eq / initial_capital - 1.0) * 100.0
-    n_bars = len(equity_curve)
-    years = max(1e-9, (n_bars - 1) / annual_bars) if n_bars > 1 else 0.0
-    cagr_pct = ((final_eq / initial_capital) ** (1.0 / years) - 1.0) * 100.0 if years > 0 and final_eq > 0 else 0.0
-
-    # Annualized Sharpe on daily close-to-close returns
-    rets = [equity_curve[i][1] / equity_curve[i - 1][1] - 1.0 for i in range(1, n_bars) if equity_curve[i - 1][1] > 0]
-    if len(rets) > 1:
-        mean_r = sum(rets) / len(rets)
-        var_r = sum((r - mean_r) ** 2 for r in rets) / len(rets)
-        sharpe = (mean_r / math.sqrt(var_r)) * math.sqrt(annual_bars) if var_r > 1e-18 else 0.0
-    else:
-        sharpe = 0.0
+    strat_m = _compute_curve_metrics(equity_curve, rf_daily_list, float(initial_capital), annual_bars)
+    bh_m = _compute_curve_metrics(bh_curve, rf_daily_list, float(initial_capital), annual_bars)
 
     wins = [tr for tr in trades if tr['net_pnl'] > 0]
     losses = [tr for tr in trades if tr['net_pnl'] < 0]
     gross_win = sum(tr['net_pnl'] for tr in wins)
     gross_loss = abs(sum(tr['net_pnl'] for tr in losses))
     profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (float('inf') if gross_win > 0 else 0.0)
+    final_eq = equity_curve[-1][1] if equity_curve else float(initial_capital)
+    n_bars = len(equity_curve)
 
     return {
-        'total_return_pct': total_return_pct,
-        'cagr_pct': cagr_pct,
-        'max_drawdown_pct': max_dd,
+        'start_date': _ts_to_date(equity_curve[0][0]) if equity_curve else None,
+        'end_date': _ts_to_date(equity_curve[-1][0]) if equity_curve else None,
+        'total_return_pct': strat_m['total_return_pct'],
+        'cagr_pct': strat_m['cagr_pct'],
+        'ann_vol_pct': strat_m['ann_vol_pct'],
+        'max_drawdown_pct': strat_m['max_drawdown_pct'],
         'max_drawdown_intraday_pct': max_dd_intra,
-        'sharpe': sharpe,
+        'sharpe': strat_m['sharpe'],
+        'calmar': strat_m['calmar'],
         'closed_trades': len(trades),
         'open_trades': 1 if pos != 0 else 0,
         'win_rate_pct': (100.0 * len(wins) / len(trades)) if trades else 0.0,
+        'win_rate_ci95': wilson_ci95(len(wins), len(trades)),
         'profit_factor': profit_factor,
+        'exposure_pct': (100.0 * bars_in_market / n_bars) if n_bars else 0.0,
         'final_equity': final_eq,
-        'buy_hold_return_pct': (bh_last - 1.0) * 100.0,
-        'buy_hold_max_drawdown_pct': bh_max_dd,
+        'buy_hold_return_pct': bh_m['total_return_pct'],
+        'buy_hold_cagr_pct': bh_m['cagr_pct'],
+        'buy_hold_ann_vol_pct': bh_m['ann_vol_pct'],
+        'buy_hold_max_drawdown_pct': bh_m['max_drawdown_pct'],
+        'buy_hold_sharpe': bh_m['sharpe'],
+        'buy_hold_calmar': bh_m['calmar'],
         'trades': trades,
         'equity_curve': equity_curve,
     }

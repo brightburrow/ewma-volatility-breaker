@@ -13,13 +13,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run Python parity & unit tests
+      - name: Install ewma_vb package (zero runtime dependencies)
+        run: python3 -m pip install --no-deps -e . && python3 -c "import ewma_vb; assert set(ewma_vb.PRESETS) == {'SPY-3', 'BTC-1'}"
+      - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -v
-      - name: Validate Colab notebook JSON
+      - name: Validate notebook schema, code syntax, and committed outputs
         run: |
-          python3 -c "
+          python3 - <<'EOF'
           import json
           nb = json.load(open('notebooks/reproduce_spy_btc.ipynb'))
-          assert nb['nbformat'] == 4 and len(nb['cells']) >= 5
-          print(f'Notebook valid: {len(nb[\"cells\"])} cells')
-          "
+          assert nb['nbformat'] == 4, 'Expected nbformat 4'
+          code_cells = [c for c in nb['cells'] if c['cell_type'] == 'code']
+          assert len(code_cells) >= 5, 'Expected at least 5 code cells'
+          for idx, cell in enumerate(code_cells):
+              src = ''.join(cell['source'])
+              compile(src, f'cell_{idx}', 'exec')
+              assert len(cell.get('outputs', [])) > 0, f'Code cell {idx} has no committed outputs'
+          print(f'Notebook OK: {len(nb["cells"])} cells ({len(code_cells)} executed code cells syntax-verified)')
+          EOF

@@ -1,7 +1,8 @@
 //@version=6
 // EWMA + Volatility Breaker — Bright Burrow Labs (https://brightburrowlabs.com)
-// Open-source reference strategy with SPY-3 (SPY 1D) and BTC-1 (BTCUSDT 1D) presets.
+// Open-source reference strategy with SPY-3 (SPY 1D) and BTC-1 (BTC 1D) presets.
 // Causal close-confirmed signals; orders execute at the next bar's open (zero lookahead).
+// Default friction: 0.05%/side commission + 1 tick slippage (adjust to 0.07% for BTC).
 strategy(
     "EWMA + Volatility Breaker [Bright Burrow Labs]",
     shorttitle = "EWMA-VB",
@@ -10,10 +11,12 @@ strategy(
     default_qty_type = strategy.percent_of_equity,
     default_qty_value = 100,
     commission_type = strategy.commission.percent,
-    commission_value = 0.0,
+    commission_value = 0.05,
+    slippage = 1,
     process_orders_on_close = false,
     pyramiding = 0,
-    calc_on_every_tick = false
+    calc_on_every_tick = false,
+    calc_on_order_fills = false
 )
 
 // ── Preset Selector ──────────────────────────────────────────────────────────
@@ -26,7 +29,7 @@ preset = input.string(
         "BTC-1 (BTC 1D · DEMA 20/80)"
     ],
     group = "Preset",
-    tooltip = "Select a validated preset or choose Custom to use the manual parameters below."
+    tooltip = "Select a reference preset or choose Custom to use the manual parameters below."
 )
 
 // ── Custom Strategy Inputs ───────────────────────────────────────────────────
@@ -61,14 +64,14 @@ breakerBlk = isSpy3 ? 3      : isBtc1 ? 3      : inBreakerBlk
 tradeDir   = (isSpy3 or isBtc1) ? "Long Only" : inDirection
 src        = (isSpy3 or isBtc1) ? close       : inSource
 
-// ── Moving Average Helper (exact parity with python/ewma.py) ─────────────────
-f_carver_ewma(float x, int len) =>
+// ── Moving Average Helper (unconditional ta.* calls avoid Pine v6 warnings) ──
+f_carver_ewma(float x, simple int len) =>
     float alpha = 2.0 / (len + 1)
     var float val = na
     val := na(val) ? x : (na(x) ? val : alpha * x + (1.0 - alpha) * val)
     val
 
-f_carver_finite(float x, int len) =>
+f_carver_finite(float x, simple int len) =>
     float alpha = 2.0 / (len + 1)
     float s = 0.0
     float ws = 0.0
@@ -81,21 +84,28 @@ f_carver_finite(float x, int len) =>
         w *= (1.0 - alpha)
     ws != 0.0 ? s / ws : na
 
-f_ma(float x, int len, string kind) =>
+f_ma(float x, simple int len, simple string kind) =>
+    float vSma  = ta.sma(x, len)
+    float vEma  = ta.ema(x, len)
+    float vRma  = ta.rma(x, len)
+    float vWma  = ta.wma(x, len)
+    float vVwma = ta.vwma(x, len)
+    float vE2   = ta.ema(vEma, len)
+    float vDema = 2.0 * vEma - vE2
+    float vHma  = ta.hma(x, len)
+    float vCew  = f_carver_ewma(x, len)
+    float vCfin = f_carver_finite(x, len)
     switch kind
-        "SMA"                => ta.sma(x, len)
-        "EMA"                => ta.ema(x, len)
-        "SMMA (RMA)"         => ta.rma(x, len)
-        "WMA"                => ta.wma(x, len)
-        "VWMA"               => ta.vwma(x, len)
-        "DEMA"               =>
-            float e1 = ta.ema(x, len)
-            float e2 = ta.ema(e1, len)
-            2.0 * e1 - e2
-        "HMA"                => ta.hma(x, len)
-        "Carver EWMA"        => f_carver_ewma(x, len)
-        "Carver EWMA Finite" => f_carver_finite(x, len)
-        => ta.ema(x, len)
+        "SMA"                => vSma
+        "EMA"                => vEma
+        "SMMA (RMA)"         => vRma
+        "WMA"                => vWma
+        "VWMA"               => vVwma
+        "DEMA"               => vDema
+        "HMA"                => vHma
+        "Carver EWMA"        => vCew
+        "Carver EWMA Finite" => vCfin
+        => vEma
 
 // ── Signal & Volatility Breaker State Machine ────────────────────────────────
 maEntryFast = f_ma(src, entryFast, maType)
