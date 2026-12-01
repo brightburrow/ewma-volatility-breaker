@@ -252,6 +252,52 @@ class TestBreakerExecutionAndMetrics(unittest.TestCase):
         self.assertAlmostEqual(hi, 91.1, delta=0.5)
         self.assertEqual(ewma_vb.wilson_ci95(0, 0), (0.0, 0.0))
 
+    def test_slice_backtest_chains_multiplicatively(self):
+        closes = [100.0 * (1.001 ** i) * (1.0 + 0.02 * math.sin(i / 8.0)) for i in range(400)]
+        bars = _make_bars(closes)
+        full = ewma_vb.backtest(bars, ewma_vb.PRESETS['BTC-1'], commission_pct=0.07, annual_bars=365.0)
+        t_start = bars[100]['time']
+        t_mid_end = bars[249]['time']
+        t_mid_next = bars[250]['time']
+        t_end = bars[399]['time']
+
+        whole = ewma_vb.slice_backtest(full, start_time=t_start, end_time=t_end, annual_bars=365.0)
+        h1 = ewma_vb.slice_backtest(full, start_time=t_start, end_time=t_mid_end, annual_bars=365.0)
+        h2 = ewma_vb.slice_backtest(full, start_time=t_mid_next, end_time=t_end, annual_bars=365.0)
+
+        chained = (1.0 + h1['total_return_pct'] / 100.0) * (1.0 + h2['total_return_pct'] / 100.0)
+        self.assertAlmostEqual(chained, 1.0 + whole['total_return_pct'] / 100.0, places=9)
+        chained_bh = (1.0 + h1['buy_hold_return_pct'] / 100.0) * (1.0 + h2['buy_hold_return_pct'] / 100.0)
+        self.assertAlmostEqual(chained_bh, 1.0 + whole['buy_hold_return_pct'] / 100.0, places=9)
+
+    def test_sync_initial_position_enters_active_trend(self):
+        # Downtrend -> strong uptrend -> crossunder
+        closes = (
+            [100.0 - 0.5 * i for i in range(25)]
+            + [88.0 + 1.5 * i for i in range(40)]
+            + [148.0 - 1.5 * i for i in range(30)]
+        )
+        bars = _make_bars(closes)
+        params = {
+            'ma_type': 'EMA',
+            'entry_fast': 5,
+            'entry_slow': 15,
+            'exit_fast': 5,
+            'exit_slow': 15,
+            'filter_length': 20,
+            'breaker_vol': 10.0,
+            'breaker_block': 3,
+            'source': 'close',
+            'direction': 'long_only',
+        }
+        # Start mid-uptrend (bar 45): cold-start stays flat, synced enters at bar 45 open!
+        t_mid = bars[45]['time']
+        r_cold = ewma_vb.backtest(bars, params, start_time=t_mid, sync_initial_position=False)
+        r_sync = ewma_vb.backtest(bars, params, start_time=t_mid, sync_initial_position=True)
+        self.assertEqual(r_cold['closed_trades'], 0)
+        self.assertEqual(r_sync['closed_trades'], 1)
+        self.assertEqual(r_sync['trades'][0]['entry_time'], t_mid)
+
 
 if __name__ == '__main__':
     unittest.main()

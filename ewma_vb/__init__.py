@@ -8,6 +8,7 @@ from .engine import (
     SignalRow,
     backtest,
     pine_stdev,
+    slice_backtest,
     wilson_ci95,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     'backtest_sma_cross',
     'backtest_sma_filter',
     'pine_stdev',
+    'slice_backtest',
     'wilson_ci95',
 ]

@@ -28,10 +28,12 @@ def _run_boolean_baseline(
     pending_qty = 0.0
 
     equity_curve: list[tuple[int, float]] = []
+    bh_curve: list[tuple[int, float]] = []
     rf_daily_list: list[float] = []
     trades: list[dict] = []
     bars_in_market = 0
     last_ann_rf = 0.0
+    bh_first: float | None = None
 
     for bar in bars:
         want_long = signal_fn(bar)
@@ -45,12 +47,15 @@ def _run_boolean_baseline(
         o, c = float(bar['open']), float(bar['close'])
         daily_rf, last_ann_rf = _daily_rf_lookup(t, cash_yield_series, last_ann_rf, cash_yield_annual, annual_bars)
         rf_daily_list.append(daily_rf)
+        if bh_first is None:
+            bh_first = o
+        bh_curve.append((t, float(initial_capital) * (c / bh_first)))
 
         if pending == 'close' and pos == 1:
             gross = qty * (o - entry_price)
             ex_fee = abs(qty * o) * fee_rate
             cash += gross - ex_fee
-            trades.append({'net_pnl': gross - ex_fee - entry_fee})
+            trades.append({'exit_time': t, 'net_pnl': gross - ex_fee - entry_fee})
             pos = 0
             qty = 0.0
         elif pending == 'long' and pos == 0 and pending_qty > 0.0:
@@ -99,7 +104,10 @@ def _run_boolean_baseline(
         'win_rate_ci95': wilson_ci95(len(wins), len(trades)),
         'profit_factor': pf,
         'exposure_pct': (100.0 * bars_in_market / n_bars) if n_bars else 0.0,
+        'trades': trades,
         'equity_curve': equity_curve,
+        'bh_curve': bh_curve,
+        'rf_daily': rf_daily_list,
     }
 
 

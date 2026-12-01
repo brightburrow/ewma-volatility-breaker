@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software or research model, please cite it as below."
 title: "EWMA + Volatility Breaker"
-version: "1.0.0"
+version: "1.0.1"
 date-released: "2026-11-30"
 license: "MIT"
 url: "https://brightburrowlabs.com"

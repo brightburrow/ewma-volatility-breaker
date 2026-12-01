@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ewma-volatility-breaker"
-version = "1.0.0"
+version = "1.0.1"
 description = "Causal EWMA + Volatility Breaker trend-following research model (zero-dependency Python engine + Pine Script v6)."
 readme = "README.md"
 license = { file = "LICENSE" }

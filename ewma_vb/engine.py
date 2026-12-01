@@ -410,6 +410,7 @@ def backtest(
     params: dict,
     *,
     signal_bars: list[dict] | None = None,
+    sync_initial_position: bool = False,
     start_time: int | None = None,
     end_time: int | None = None,
     initial_capital: float = 10_000.0,
@@ -428,6 +429,10 @@ def backtest(
     params : dict of EWMAEngine parameters (e.g. PRESETS['SPY-3'] or PRESETS['BTC-1']).
     signal_bars : optional separate OHLCV bars for generating signals (e.g. SPY signals
         executed on SSO bars). Matched to `bars` by UTC calendar date (YYYY-MM-DD).
+    sync_initial_position : if True, tracks the continuous signal position on all bars
+        prior to the first evaluated execution bar and, if already in a position at the
+        start of the evaluation window, enters at the first execution bar's open (paying
+        normal entry commission) rather than sitting cold-flat until the next crossover.
     start_time / end_time : optional inclusive ms timestamp bounds. Indicators always
         warm up on all earlier bars; orders only execute inside [start_time, end_time].
     commission_pct : one-way fee in percent (e.g. 0.05 for 5 bps, 0.07 for 7 bps).
@@ -470,6 +475,10 @@ def backtest(
     last_ann_rf = 0.0
     effective_rf_series = rf_series if rf_series is not None else cash_yield_series
     bh_first: float | None = None
+    # Track continuous pre-window signal position (used only when sync_initial_position=True)
+    shadow_pos = 0
+    shadow_pending: list[str] = []
+    started = False
 
     def close_position(fill_price: float, fill_time: int, reason: str) -> None:
         nonlocal cash, pos, qty, entry_price, entry_time, entry_fee
@@ -494,8 +503,36 @@ def backtest(
         entry_fee = 0.0
 
     for sig_bar, exec_bar in stream:
+        # Advance shadow state at this bar's open before stepping current close signal
+        for sp in shadow_pending:
+            if sp == 'close_long' and shadow_pos == 1:
+                shadow_pos = 0
+            elif sp == 'close_short' and shadow_pos == -1:
+                shadow_pos = 0
+            elif sp == 'long':
+                shadow_pos = 1
+            elif sp == 'short':
+                shadow_pos = -1
+        shadow_pending = []
+
         sig = engine.step(sig_bar)
+
+        def _queue_shadow() -> None:
+            if sig.breaker_trigger and shadow_pos == 1:
+                shadow_pending.append('close_long')
+            if sig.long_condition:
+                if shadow_pos == -1:
+                    shadow_pending.append('close_short')
+                if shadow_pos != 1:
+                    shadow_pending.append('long')
+            if sig.short_condition:
+                if shadow_pos == 1:
+                    shadow_pending.append('close_long')
+                if both and shadow_pos != -1:
+                    shadow_pending.append('short')
+
         if exec_bar is None:
+            _queue_shadow()
             continue
         t = exec_bar['time']
         if end_time is not None and t > end_time:
@@ -503,6 +540,7 @@ def backtest(
         if start_time is not None and t < start_time:
             _, last_ann_cash = _daily_rf_lookup(t, cash_yield_series, last_ann_cash, cash_yield_annual, annual_bars)
             _, last_ann_rf = _daily_rf_lookup(t, effective_rf_series, last_ann_rf, cash_yield_annual if rf_series is None else 0.0, annual_bars)
+            _queue_shadow()
             continue
 
         o, h, l, c = (
@@ -514,6 +552,18 @@ def backtest(
         daily_cash, last_ann_cash = _daily_rf_lookup(t, cash_yield_series, last_ann_cash, cash_yield_annual, annual_bars)
         daily_rf, last_ann_rf = _daily_rf_lookup(t, effective_rf_series, last_ann_rf, cash_yield_annual if rf_series is None else 0.0, annual_bars)
         rf_daily_list.append(daily_rf)
+
+        if not started:
+            started = True
+            if sync_initial_position and shadow_pos != 0 and o > 0.0:
+                q_sync = float(initial_capital) * leverage / o
+                open_fee = q_sync * o * fee_rate
+                cash -= open_fee
+                pos = shadow_pos
+                qty = q_sync
+                entry_price = o
+                entry_time = t
+                entry_fee = open_fee
 
         if bh_first is None:
             bh_first = o
@@ -601,4 +651,97 @@ def backtest(
         'buy_hold_calmar': bh_m['calmar'],
         'trades': trades,
         'equity_curve': equity_curve,
+        'bh_curve': bh_curve,
+        'rf_daily': rf_daily_list,
+    }
+
+
+def slice_backtest(
+    result: dict,
+    *,
+    start_time: int | None = None,
+    end_time: int | None = None,
+    annual_bars: float = 365.0,
+    initial_capital: float = 10_000.0,
+) -> dict:
+    """Slice a continuous backtest over [start_time, end_time] with zero cold-start distortion.
+
+    Anchors the sub-period to the closing equity immediately preceding `start_time` (when
+    available), so consecutive non-overlapping sub-periods chain multiplicatively to the
+    exact full-period return with 0.0% gap for both the strategy and Buy & Hold.
+    """
+    eq_full = result['equity_curve']
+    bh_full = result.get('bh_curve', [])
+    rf_full = result.get('rf_daily', [])
+
+    idxs = [
+        i for i, (t, _) in enumerate(eq_full)
+        if (start_time is None or t >= start_time) and (end_time is None or t <= end_time)
+    ]
+    if not idxs:
+        raise ValueError('No bars fall inside the requested slice window')
+
+    first_i, last_i = idxs[0], idxs[-1]
+    has_prev = first_i > 0
+    base_idx = first_i - 1 if has_prev else first_i
+
+    base_eq = eq_full[base_idx][1]
+    scale_eq = float(initial_capital) / base_eq if base_eq > 0.0 else 1.0
+    sub_eq = [(eq_full[i][0], eq_full[i][1] * scale_eq) for i in range(base_idx, last_i + 1)]
+    sub_rf = [rf_full[i] if i < len(rf_full) else 0.0 for i in range(base_idx, last_i + 1)]
+    strat_m = _compute_curve_metrics(sub_eq, sub_rf, float(initial_capital), annual_bars)
+
+    if bh_full:
+        base_bh = bh_full[base_idx][1]
+        scale_bh = float(initial_capital) / base_bh if base_bh > 0.0 else 1.0
+        sub_bh = [(bh_full[i][0], bh_full[i][1] * scale_bh) for i in range(base_idx, last_i + 1)]
+        bh_m = _compute_curve_metrics(sub_bh, sub_rf, float(initial_capital), annual_bars)
+    else:
+        sub_bh = []
+        bh_m = {
+            'total_return_pct': 0.0,
+            'cagr_pct': 0.0,
+            'ann_vol_pct': 0.0,
+            'max_drawdown_pct': 0.0,
+            'sharpe': 0.0,
+            'calmar': 0.0,
+        }
+
+    t_lo = eq_full[first_i][0]
+    t_hi = eq_full[last_i][0]
+    sub_trades = [
+        tr for tr in result.get('trades', [])
+        if tr.get('exit_time') is not None and t_lo <= tr['exit_time'] <= t_hi
+    ]
+    wins = [tr for tr in sub_trades if tr['net_pnl'] > 0]
+    losses = [tr for tr in sub_trades if tr['net_pnl'] < 0]
+    gw = sum(tr['net_pnl'] for tr in wins)
+    gl = abs(sum(tr['net_pnl'] for tr in losses))
+    pf = (gw / gl) if gl > 0 else (float('inf') if gw > 0 else 0.0)
+
+    # Exposed equity curve covers the requested [first_i .. last_i] timestamps
+    out_eq = sub_eq[1:] if has_prev else sub_eq
+    out_bh = sub_bh[1:] if (has_prev and sub_bh) else sub_bh
+    return {
+        'start_date': _ts_to_date(t_lo),
+        'end_date': _ts_to_date(t_hi),
+        'total_return_pct': strat_m['total_return_pct'],
+        'cagr_pct': strat_m['cagr_pct'],
+        'ann_vol_pct': strat_m['ann_vol_pct'],
+        'max_drawdown_pct': strat_m['max_drawdown_pct'],
+        'sharpe': strat_m['sharpe'],
+        'calmar': strat_m['calmar'],
+        'closed_trades': len(sub_trades),
+        'win_rate_pct': (100.0 * len(wins) / len(sub_trades)) if sub_trades else 0.0,
+        'win_rate_ci95': wilson_ci95(len(wins), len(sub_trades)),
+        'profit_factor': pf,
+        'buy_hold_return_pct': bh_m['total_return_pct'],
+        'buy_hold_cagr_pct': bh_m['cagr_pct'],
+        'buy_hold_ann_vol_pct': bh_m['ann_vol_pct'],
+        'buy_hold_max_drawdown_pct': bh_m['max_drawdown_pct'],
+        'buy_hold_sharpe': bh_m['sharpe'],
+        'buy_hold_calmar': bh_m['calmar'],
+        'trades': sub_trades,
+        'equity_curve': out_eq,
+        'bh_curve': out_bh,
     }
