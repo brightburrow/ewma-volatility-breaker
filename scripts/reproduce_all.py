@@ -103,7 +103,7 @@ def fmt_row(label: str, r: dict, is_bh: bool = False) -> dict:
 
 def print_table(title: str, rows: list[dict]) -> None:
     print(f'\n=== {title} ===')
-    hdr = f"{'Strategy':<38s} {'Window':<24s} {'Total PnL':>10s} {'CAGR':>8s} {'Vol':>7s} {'MaxDD':>7s} {'Sharpe':>7s} {'Calmar':>7s} {'Trades':>7s} {'WinRate (95% CI)':>20s}"
+    hdr = f"{'Strategy':<38s} {'Window':<24s} {'Total Ret':>10s} {'CAGR':>8s} {'Vol':>7s} {'MaxDD':>7s} {'Sharpe':>7s} {'Calmar':>7s} {'Trades':>7s} {'WinRate (95% CI)':>20s}"
     print(hdr)
     print('-' * len(hdr))
     for row in rows:
@@ -250,7 +250,7 @@ def make_charts(
         ax.set_yticks(range(len(p['fasts'])), p['fasts'])
         ax.set_xlabel('Slow Length')
         ax.set_ylabel('Fast Length')
-        ax.set_title(f"{title}\n({p['beat_ret_count']}/25 beat B&H +{p['bh_ret']:,.0f}%)", fontsize=10.5, fontweight='bold')
+        ax.set_title(f"{title}\n({p['beat_ret_count']}/25 beat B&H {p['bh_ret']:+,.0f}%)", fontsize=10.5, fontweight='bold')
         span = max(1e-9, vmax - vmin)
         for i in range(len(p['fasts'])):
             for j in range(len(p['slows'])):
@@ -260,13 +260,13 @@ def make_charts(
                 star = '*' if (i == 2 and j == 2) else ''
                 ax.text(
                     j, i,
-                    f"{star}+{val:,.0f}%\nDD {dd[i, j]:.0f}%",
+                    f"{star}{val:+,.0f}%\nDD {dd[i, j]:.0f}%",
                     ha='center', va='center',
                     color=txt_color, fontsize=8.2,
                     fontweight='bold' if star else 'normal',
                 )
         cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        cb.set_label('Total PnL %', fontsize=8.5)
+        cb.set_label('Total Return %', fontsize=8.5)
 
     fig.suptitle('Parameter Sensitivity Plateaus (±20% Fast/Slow Lengths, Continuous Runs; * = Preset)', fontsize=12.5, fontweight='bold', y=1.01)
     plt.tight_layout()
@@ -310,14 +310,14 @@ def main() -> None:
         fmt_row('Benchmark: 1x SPY Buy & Hold', res_spy_94, is_bh=True),
     ])
 
-    # Modern Electronic Era (2000-01-03 .. 2026-11-30), sliced from continuous 1993 run
+    # SPY from 2000 onward (2000-01-03 .. 2026-11-30), sliced from continuous 1993 run
     s00 = ts_ms('2000-01-03')
     res_spy_00 = slice_backtest(spy_cont, start_time=s00, end_time=end_ts, annual_bars=252.0)
     res_spy_nocash_00 = slice_backtest(spy_nocash_cont, start_time=s00, end_time=end_ts, annual_bars=252.0)
     res_spy_nobrk_00 = slice_backtest(spy_nobrk_cont, start_time=s00, end_time=end_ts, annual_bars=252.0)
     res_spy_sma200_00 = slice_backtest(spy_sma200_cont, start_time=s00, end_time=end_ts, annual_bars=252.0)
     res_spy_50_200_00 = slice_backtest(spy_50_200_cont, start_time=s00, end_time=end_ts, annual_bars=252.0)
-    print_table('SPY Electronic Era (2000-01-03 .. 2026-11-30, continuous from 1993)', [
+    print_table('SPY 2000 Onward (2000-01-03 .. 2026-11-30, continuous from 1993)', [
         fmt_row('SPY-3 (1x SPY + ^IRX T-bills)', res_spy_00),
         fmt_row('SPY-3 (1x SPY, 0% cash yield)', res_spy_nocash_00),
         fmt_row('SPY-3 (Breaker OFF + T-bills)', res_spy_nobrk_00),
@@ -329,6 +329,8 @@ def main() -> None:
     # Non-overlapping SPY halves (2000-2012 vs 2013-2026), sliced from continuous 1993 run
     spy_h1 = slice_backtest(spy_cont, start_time=s00, end_time=ts_ms('2012-12-31') + 86_400_000 - 1, annual_bars=252.0)
     spy_h2 = slice_backtest(spy_cont, start_time=ts_ms('2013-01-02'), end_time=end_ts, annual_bars=252.0)
+    spy_h1_nobrk = slice_backtest(spy_nobrk_cont, start_time=s00, end_time=ts_ms('2012-12-31') + 86_400_000 - 1, annual_bars=252.0)
+    spy_h2_nobrk = slice_backtest(spy_nobrk_cont, start_time=ts_ms('2013-01-02'), end_time=end_ts, annual_bars=252.0)
     # Assert exact multiplicative chaining (0.0% gap!)
     chained_spy = (1.0 + spy_h1['total_return_pct'] / 100.0) * (1.0 + spy_h2['total_return_pct'] / 100.0)
     full_spy_mult = 1.0 + res_spy_00['total_return_pct'] / 100.0
@@ -337,7 +339,7 @@ def main() -> None:
     full_spy_bh_mult = 1.0 + res_spy_00['buy_hold_return_pct'] / 100.0
     assert abs(chained_spy_bh - full_spy_bh_mult) < 1e-9, f'SPY B&H chaining mismatch: {chained_spy_bh} vs {full_spy_bh_mult}'
 
-    # --- 2. Live SSO Era (2006-06-21 .. 2026-11-30) with synced initial position ---
+    # --- 2. SPY-3 signals executed in SSO (2006-06-21 .. 2026-11-30) with synced initial position ---
     sso_start = ts_ms('2006-06-21')
     res_sso_sync = backtest(
         sso_bars, PRESETS['SPY-3'],
@@ -350,7 +352,7 @@ def main() -> None:
         annual_bars=252.0,
     )
     res_spy_sso_era = slice_backtest(spy_cont, start_time=sso_start, end_time=end_ts, annual_bars=252.0)
-    print_table('Live SSO Leveraged Sleeve (2006-06-21 .. 2026-11-30, synced continuous state)', [
+    print_table('SPY-3 Signals Executed in 2x SSO (2006-06-21 .. 2026-11-30, synced continuous state)', [
         fmt_row('SPY-3 (SPY -> 2x SSO + T-bills)', res_sso_sync),
         fmt_row('Benchmark: 2x SSO Buy & Hold', res_sso_sync, is_bh=True),
         fmt_row('SPY-3 (1x SPY + T-bills, same era)', res_spy_sso_era),
@@ -379,6 +381,7 @@ def main() -> None:
     # Non-overlapping BTC halves (2015-2019 vs 2020-2026), sliced from continuous run
     btc_h1 = slice_backtest(btc_cont, start_time=s15, end_time=ts_ms('2019-12-31') + 86_400_000 - 1, annual_bars=365.0)
     btc_h2 = slice_backtest(btc_cont, start_time=ts_ms('2020-01-01'), end_time=end_ts, annual_bars=365.0)
+    btc_h1_nobrk = slice_backtest(btc_nobrk_cont, start_time=s15, end_time=ts_ms('2019-12-31') + 86_400_000 - 1, annual_bars=365.0)
     btc_h2_nobrk = slice_backtest(btc_nobrk_cont, start_time=ts_ms('2020-01-01'), end_time=end_ts, annual_bars=365.0)
     chained_btc = (1.0 + btc_h1['total_return_pct'] / 100.0) * (1.0 + btc_h2['total_return_pct'] / 100.0)
     full_btc_mult = 1.0 + res_btc['total_return_pct'] / 100.0
@@ -386,10 +389,13 @@ def main() -> None:
 
     print_table('Non-Overlapping Sub-Periods (Continuous Runs — 0.0% Chaining Gap Verified)', [
         fmt_row('SPY-3 (2000–2012)', spy_h1),
+        fmt_row('SPY-3 Breaker OFF (2000–2012)', spy_h1_nobrk),
         fmt_row('SPY B&H (2000–2012)', spy_h1, is_bh=True),
         fmt_row('SPY-3 (2013–2026)', spy_h2),
+        fmt_row('SPY-3 Breaker OFF (2013–2026)', spy_h2_nobrk),
         fmt_row('SPY B&H (2013–2026)', spy_h2, is_bh=True),
         fmt_row('BTC-1 (2015–2019)', btc_h1),
+        fmt_row('BTC-1 Breaker OFF (2015–2019)', btc_h1_nobrk),
         fmt_row('BTC B&H (2015–2019)', btc_h1, is_bh=True),
         fmt_row('BTC-1 (2020–2026)', btc_h2),
         fmt_row('BTC-1 Breaker OFF (2020–2026)', btc_h2_nobrk),
@@ -425,9 +431,9 @@ def main() -> None:
         ('BTC-1 (2020–2026)', plat_btc_2020),
     ]:
         print(
-            f"  {label:<20s}: {p['beat_ret_count']:2d}/25 beat B&H return (+{p['bh_ret']:,.1f}%), "
+            f"  {label:<20s}: {p['beat_ret_count']:2d}/25 beat B&H return ({p['bh_ret']:+,.1f}%), "
             f"{p['beat_sh_count']:2d}/25 beat B&H Sharpe ({p['bh_sh']:.2f}) | "
-            f"median PnL +{p['median_pnl']:,.1f}%, median DD {p['median_dd']:.1f}%, median Sharpe {p['median_sharpe']:.2f}"
+            f"median return {p['median_pnl']:+,.1f}%, median DD {p['median_dd']:.1f}%, median Sharpe {p['median_sharpe']:.2f}"
         )
 
     make_charts(
